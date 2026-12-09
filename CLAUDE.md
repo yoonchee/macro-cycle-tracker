@@ -82,7 +82,9 @@ which is Treasury's own convention. Two things to keep straight:
   so `us.debt.maturing_1y_pct` and `us.debt.bill_share_pct` are scored beside
   it and any of the three can fire. Reporting only the average would have said
   nothing was happening.
-- Auction `total_accepted` is competitive + noncompetitive + **SOMA**, and the
+- Auction results come from TreasuryDirect (`TA_WS/securities/search`), not
+  Fiscal Data's `auctions_query`, which stopped updating after the 2026-10-20
+  issues. `grandTotalParAwarded` is competitive + noncompetitive + **SOMA**, and the
   SOMA leg is the Fed rolling its own holdings rather than the market financing
   the deficit, so it is subtracted. Bills are excluded from issuance maturity: a
   4-week bill is sold thirteen times a year, so a bill-inclusive average measures

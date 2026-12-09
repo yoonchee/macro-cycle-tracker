@@ -32,6 +32,15 @@ YIELD_CSV = (
 # is what Gauge 1 measures.
 PUBLIC_ISSUES = "INTEREST EXPENSE ON PUBLIC ISSUES"
 
+# Auction results. Fiscal Data labels TIPS and FRNs as "Note"; TreasuryDirect
+# types them separately, so all four coupon types are asked for by name.
+TREASURYDIRECT = "https://www.treasurydirect.gov/TA_WS"
+TD_COUPON_TYPES = ("Note", "Bond", "TIPS", "FRN")
+# One request per type and ~60 coupon auctions a year, so fetch enough to
+# rewrite the whole five-year chart window every run rather than leaning on the
+# store: a year of lead-in plus the window, with a month's slack.
+ISSUANCE_YEARS = 6.1
+
 
 def _get(path, **params):
     r = requests.get(f"{FISCAL}{path}", params=params, headers=UA, timeout=TIMEOUT)
@@ -262,7 +271,7 @@ def marketable_mix(years=MSPD_YEARS):
     return out
 
 
-def issuance_maturity(years=MSPD_YEARS):
+def issuance_maturity(years=ISSUANCE_YEARS):
     """Twelve-month rolling weighted-average maturity of new COUPON issuance.
 
     Bills are excluded on purpose. Gross issuance is ~85% bills in every period
@@ -271,27 +280,36 @@ def issuance_maturity(years=MSPD_YEARS):
     worth asking is whether, within the duration Treasury does sell, it is
     selling less of it.
 
-    SOMA add-ons are removed: `total_accepted` is competitive + noncompetitive +
-    SOMA, and the SOMA leg is the Fed rolling its own holdings, not the market
-    financing the deficit.
+    SOMA add-ons are removed: `grandTotalParAwarded` is competitive +
+    noncompetitive + SOMA, and the SOMA leg is the Fed rolling its own holdings,
+    not the market financing the deficit.
+
+    Source is TreasuryDirect's auction service, not Fiscal Data's
+    `auctions_query`: the latter stopped updating after the 2026-10-20 issues
+    (as did `upcoming_auctions`). Over every auction both covered (Sep–Oct
+    2026), TreasuryDirect's grandTotalParAwarded / somaNoncompetitiveParAwarded
+    equalled Fiscal Data's total_accepted / soma_accepted to the dollar.
     """
-    rows = _paged("/v1/accounting/od/auctions_query",
-                  filter=f"issue_date:gte:{_since(years + 1)}",
-                  fields="security_type,issue_date,maturity_date,total_accepted,soma_accepted",
-                  sort="-issue_date")
+    start = dt.date.fromisoformat(_since(years))
     coupons = []
-    for r in rows:
-        if r.get("security_type") == "Bill":
-            continue
-        ta = r.get("total_accepted")
-        if not ta or ta == "null":
-            continue
-        amt = float(ta) - float(r.get("soma_accepted") or 0)
-        if amt <= 0:
-            continue
-        iss = dt.date.fromisoformat(r["issue_date"])
-        mat = dt.date.fromisoformat(r["maturity_date"])
-        coupons.append((iss, amt, (mat - iss).days / 365.25))
+    for kind in TD_COUPON_TYPES:
+        r = requests.get(f"{TREASURYDIRECT}/securities/search", headers=UA,
+                         timeout=BULK_TIMEOUT,
+                         params={"format": "json", "type": kind,
+                                 "dateFieldName": "issueDate",
+                                 "startDate": start.isoformat(),
+                                 "endDate": dt.date.today().isoformat()})
+        r.raise_for_status()
+        for a in r.json():
+            ta = a.get("grandTotalParAwarded")
+            if not ta:          # announced, not yet auctioned
+                continue
+            amt = float(ta) - float(a.get("somaNoncompetitiveParAwarded") or 0)
+            if amt <= 0:
+                continue
+            iss = dt.date.fromisoformat(a["issueDate"][:10])
+            mat = dt.date.fromisoformat(a["maturityDate"][:10])
+            coupons.append((iss, amt, (mat - iss).days / 365.25))
     if not coupons:
         return []
     coupons.sort()
@@ -300,8 +318,13 @@ def issuance_maturity(years=MSPD_YEARS):
     out = []
     for m in month_ends:
         window = [(a, y) for i, a, y in coupons if m - dt.timedelta(days=365) < i <= m]
+        # The whole trailing year must lie inside what was fetched. A window
+        # that starts before `start` is computed from part of a year, and since
+        # the store upserts, it would overwrite a good reading with a bad one.
+        if m - dt.timedelta(days=365) < start:
+            continue
         amt = sum(a for a, _ in window)
-        if amt <= 0 or len(window) < 12:      # not a full year of auctions yet
+        if amt <= 0:
             continue
         out.append({"series": "us.issuance.coupon_wam_months",
                     "date": m.isoformat(),
